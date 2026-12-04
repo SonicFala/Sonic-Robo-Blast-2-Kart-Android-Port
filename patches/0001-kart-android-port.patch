@@ -1,0 +1,243 @@
+diff -ruN orig/kart/d_clisrv.c SRB2Kart-Android/app/src/main/cpp/kart/d_clisrv.c
+--- orig/kart/d_clisrv.c	2026-10-24 21:52:15.391029620 +0000
++++ SRB2Kart-Android/app/src/main/cpp/kart/d_clisrv.c	2026-10-24 21:53:51.659877758 +0000
+@@ -1126,10 +1126,8 @@
+ 	CL_ABORTED,
+ 	CL_ASKFULLFILELIST,
+ 	CL_CONFIRMCONNECT,
+-#ifdef HAVE_CURL
+ 	CL_PREPAREHTTPFILES,
+ 	CL_DOWNLOADHTTPFILES,
+-#endif
+ 	CL_LEGACYREQUESTFAILED,
+ } cl_mode_t;
+ 
+diff -ruN orig/kart/d_main.c SRB2Kart-Android/app/src/main/cpp/kart/d_main.c
+--- orig/kart/d_main.c	2026-10-24 21:52:15.391071812 +0000
++++ SRB2Kart-Android/app/src/main/cpp/kart/d_main.c	2026-10-24 21:52:22.697866069 +0000
+@@ -1699,9 +1699,6 @@
+ {
+ 	const char *userhome = NULL;
+ 
+-#ifdef ANDROID
+-	return "/data/data/org.srb2/";
+-#endif
+ #ifdef _arch_dreamcast
+ 	char VMUHOME[] = "HOME=/vmu/a1";
+ 	putenv(VMUHOME); //don't use I_PutEnv
+diff -ruN orig/kart/g_game.c SRB2Kart-Android/app/src/main/cpp/kart/g_game.c
+--- orig/kart/g_game.c	2026-10-24 21:52:15.391308910 +0000
++++ SRB2Kart-Android/app/src/main/cpp/kart/g_game.c	2026-10-24 21:52:22.698618891 +0000
+@@ -1469,6 +1469,22 @@
+ 		side += ((axis * sidemove[0]) >> 10);
+ 	}
+ 
++#ifdef __ANDROID__
++	// Touch stick / tilt steering, written by the Java overlay (see android/touch_android.c)
++	{
++		extern volatile int android_touch_turn; // -1023..1023, positive = right
++		INT32 tt = android_touch_turn;
++		if (ssplayer == 1 && tt != 0 && !turnleft && !turnright && !analogjoystickmove)
++		{
++			if (encoremode)
++				tt = -tt;
++			cmd->angleturn = (INT16)(cmd->angleturn - ((tt * angleturn[1]) >> 10));
++			cmd->driftturn = (INT16)(cmd->driftturn - ((tt * angleturn[1]) >> 10));
++			side += ((tt * sidemove[0]) >> 10);
++		}
++	}
++#endif
++
+ 	// Specator mouse turning
+ 	if (player->spectator)
+ 	{
+diff -ruN orig/kart/mserv.c SRB2Kart-Android/app/src/main/cpp/kart/mserv.c
+--- orig/kart/mserv.c	2026-10-24 21:52:15.392524749 +0000
++++ SRB2Kart-Android/app/src/main/cpp/kart/mserv.c	2026-10-24 21:55:02.337349996 +0000
+@@ -564,6 +564,7 @@
+ static void
+ Advertise_OnChange(void)
+ {
++#ifdef MASTERSERVER
+ 	int different;
+ 
+ 	if (cv_advertise.value)
+@@ -586,6 +587,7 @@
+ 	{
+ 		UnregisterServer();
+ 	}
++#endif/*MASTERSERVER*/
+ 
+ #ifdef HAVE_DISCORDRPC
+ 	DRPC_UpdatePresence();
+@@ -596,3 +598,10 @@
+ 		M_PopupMasterServerRules();
+ 	}
+ }
++
++#ifndef MASTERSERVER
++// No curl / master server in the Android build: keep the symbol the netcode ticks.
++void MasterClient_Ticker(void)
++{
++}
++#endif/*!MASTERSERVER*/
+diff -ruN orig/kart/sdl/i_system.c SRB2Kart-Android/app/src/main/cpp/kart/sdl/i_system.c
+--- orig/kart/sdl/i_system.c	2026-10-24 21:52:15.397475046 +0000
++++ SRB2Kart-Android/app/src/main/cpp/kart/sdl/i_system.c	2026-10-25 04:05:24.497923313 +0000
+@@ -102,14 +102,21 @@
+ #endif
+ #endif
+ 
++#ifdef __ANDROID__
++#include <android/log.h>
++#include <unistd.h>
++#endif
++
+ #if defined (__unix__) || (defined (UNIXCOMMON) && !defined (__APPLE__))
+ #include <errno.h>
+ #include <sys/wait.h>
++#ifndef __ANDROID__ // I_Fork() runs the game in a child process; fatal under ART/JNI
+ #define NEWSIGNALHANDLER
+ #endif
++#endif
+ 
+ #ifndef NOMUMBLE
+-#ifdef __linux__ // need -lrt
++#if defined (__linux__) && !defined (__ANDROID__) // need -lrt (bionic has no shm_open anyway)
+ #include <sys/mman.h>
+ #ifdef MAP_FAILED
+ #define HAVE_SHM
+@@ -680,6 +687,9 @@
+ //
+ static void I_RegisterSignals (void)
+ {
++#ifdef __ANDROID__
++	return;
++#endif
+ #ifdef SIGINT
+ 	signal(SIGINT , quit_handler);
+ #endif
+@@ -713,6 +723,31 @@
+ 	vsprintf(txt, fmt, argptr);
+ 	va_end(argptr);
+ 
++#ifdef __ANDROID__
++	// logcat (tag SRB2Kart) and $HOME/srb2kart-log.txt, so startup errors are visible
++	__android_log_write(ANDROID_LOG_INFO, "SRB2Kart", txt);
++	{
++		static FILE *androidlog = NULL;
++		static int androidlog_tried = 0;
++		if (!androidlog && !androidlog_tried)
++		{
++			const char *ahome = getenv("HOME");
++			androidlog_tried = 1;
++			if (ahome)
++			{
++				char apath[1024];
++				snprintf(apath, sizeof apath, "%s/srb2kart-log.txt", ahome);
++				androidlog = fopen(apath, "w");
++			}
++		}
++		if (androidlog)
++		{
++			fputs(txt, androidlog);
++			fflush(androidlog);
++		}
++	}
++#endif
++
+ #ifdef HAVE_TTF
+ 	if (TTF_WasInit()) I_TTFDrawText(currentfont, solid, DEFAULTFONTFGR, DEFAULTFONTFGG, DEFAULTFONTFGB,  DEFAULTFONTFGA,
+ 	DEFAULTFONTBGR, DEFAULTFONTBGG, DEFAULTFONTBGB, DEFAULTFONTBGA, txt);
+@@ -3307,6 +3342,9 @@
+ 	*(INT32 *)2 = 4; //Alam: Debug!
+ #endif
+ 
++#ifdef __ANDROID__
++	_exit(-1);
++#endif
+ 	exit(-1);
+ }
+ 
+diff -ruN orig/kart/sdl/i_video.c SRB2Kart-Android/app/src/main/cpp/kart/sdl/i_video.c
+--- orig/kart/sdl/i_video.c	2026-10-24 21:52:15.397512384 +0000
++++ SRB2Kart-Android/app/src/main/cpp/kart/sdl/i_video.c	2026-10-25 18:36:45.200214011 +0000
+@@ -105,7 +105,15 @@
+ 
+ // synchronize page flipping with screen refresh
+ consvar_t cv_vidwait = {"vid_wait", "Off", CV_SAVE|CV_CALL|CV_NOINIT, CV_OnOff, Impl_SetVsync, 0, NULL, NULL, 0, 0, NULL};
++#ifdef __ANDROID__
++static void Impl_StretchChanged(void);
++static void Impl_ApplyLogicalSize(int w, int h);
++extern void Android_RunQueuedCommands(void);
++static consvar_t cv_stretch = {"stretch", "Off", CV_SAVE|CV_NOSHOWHELP|CV_CALL|CV_NOINIT, CV_OnOff, Impl_StretchChanged, 0, NULL, NULL, 0, 0, NULL};
++#else
+ static consvar_t cv_stretch = {"stretch", "Off", CV_SAVE|CV_NOSHOWHELP, CV_OnOff, NULL, 0, NULL, NULL, 0, 0, NULL};
++#define Impl_ApplyLogicalSize(w, h) SDL_RenderSetLogicalSize(renderer, (w), (h))
++#endif
+ 
+ UINT8 graphics_started = 0; // Is used in console.c and screen.c
+ 
+@@ -236,7 +244,7 @@
+ 	if (rendermode == render_soft)
+ 	{
+ 		SDL_RenderClear(renderer);
+-		SDL_RenderSetLogicalSize(renderer, width, height);
++		Impl_ApplyLogicalSize(width, height);
+ 		// Set up Texture
+ 		realwidth = width;
+ 		realheight = height;
+@@ -1411,11 +1419,32 @@
+ //
+ static SDL_Rect src_rect = { 0, 0, 0, 0 };
+ 
++#ifdef __ANDROID__
++// Fill the whole screen (stretch) instead of letterboxing to the original aspect ratio.
++static void Impl_ApplyLogicalSize(int w, int h)
++{
++	if (cv_stretch.value)
++		SDL_RenderSetLogicalSize(renderer, 0, 0); // 0,0 = off: texture is scaled to the window
++	else
++		SDL_RenderSetLogicalSize(renderer, w, h);
++}
++
++static void Impl_StretchChanged(void)
++{
++	if (renderer && rendermode == render_soft)
++		Impl_ApplyLogicalSize(vid.width, vid.height);
++}
++#endif
++
+ void I_FinishUpdate(void)
+ {
+ 	if (rendermode == render_none)
+ 		return; //Alam: No software or OpenGl surface
+ 
++#ifdef __ANDROID__
++	Android_RunQueuedCommands(); // settings changed from the Java side, run on the game thread
++#endif
++
+ 	SCR_CalculateFPS();
+ 
+ 	if (I_SkipFrame())
+@@ -1784,7 +1813,11 @@
+ 		// "direct3d" driver (D3D9) causes Drmingw exchndl
+ 		// to not write RPT files. Every other driver
+ 		// seems fine.
++#ifdef __ANDROID__
++		SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengles2");
++#else
+ 		SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
++#endif
+ 
+ 		renderer = SDL_CreateRenderer(window, -1, flags);
+ 		if (renderer == NULL)
+@@ -1792,7 +1825,7 @@
+ 			CONS_Printf(M_GetText("Couldn't create rendering context: %s\n"), SDL_GetError());
+ 			return SDL_FALSE;
+ 		}
+-		SDL_RenderSetLogicalSize(renderer, BASEVIDWIDTH, BASEVIDHEIGHT);
++		Impl_ApplyLogicalSize(BASEVIDWIDTH, BASEVIDHEIGHT);
+ 	}
+ 
+ 	return SDL_TRUE;
